@@ -1,9 +1,10 @@
 import os
+import html
+import sys
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Dict, Tuple, Optional
 import requests
-import json
 
 from title import get_titles
 
@@ -43,13 +44,29 @@ class GitHubAPI:
         try:
             response = requests.post(self.GRAPHQL_URL, json={'query': query}, headers=self.headers)
             response.raise_for_status()
-            return response.json()
+            payload = response.json()
         except requests.RequestException as e:
             raise APIError(f"Failed to query GitHub API: {str(e)}")
+        except ValueError as e:
+            raise APIError(f"GitHub API returned invalid JSON: {str(e)}")
+
+        if not isinstance(payload, dict):
+            raise APIError("GitHub API returned an unexpected response")
+        if payload.get("errors"):
+            messages = "; ".join(
+                error.get("message", "Unknown GraphQL error")
+                if isinstance(error, dict)
+                else str(error)
+                for error in payload["errors"]
+            )
+            raise APIError(f"GitHub GraphQL error: {messages}")
+        if "data" not in payload:
+            raise APIError("GitHub API response did not contain data")
+        return payload
 
 class GitHubCommentsExtractor:
-    def __init__(self, website_url: str, query_path: str):
-        self.api = GitHubAPI()
+    def __init__(self, website_url: str, query_path: str, token: Optional[str] = None):
+        self.api = GitHubAPI(token)
         self.website_url = website_url
         self.query_path = query_path
 
@@ -60,12 +77,12 @@ class GitHubCommentsExtractor:
             raise ConfigurationError(f"Query file not found: {filename}")
 
     def _generate_user_query(self, authors: List[str]) -> str:
-        query_parts = [f"""
+        query_parts = [f'''
         user{i}: user(login:"{author}") {{
             name
             url
             login
-        }}""" for i, author in enumerate(authors)]
+        }}''' for i, author in enumerate(authors)]
         
         return "query get_user {" + "".join(query_parts) + "\n}"
 
@@ -75,29 +92,56 @@ class GitHubCommentsExtractor:
 
     def extract_comments(self, data: Dict) -> Tuple[List[Comment], List[str]]:
         all_comments = []
-        authors = set()
+        authors = []
+        seen_authors = set()
+
+        repository = data.get("data", {}).get("repository")
+        if not isinstance(repository, dict):
+            return all_comments, list(authors)
+        discussions = repository.get("discussions")
+        if not isinstance(discussions, dict):
+            return all_comments, list(authors)
+
+        for discussion in discussions.get("nodes") or []:
+            if not isinstance(discussion, dict):
+                continue
+            comments = discussion.get("comments") or {}
+            if comments.get("totalCount", 0) <= 0:
+                continue
+            for comment in comments.get("nodes") or []:
+                if not isinstance(comment, dict):
+                    continue
+                author = comment.get("author")
+                if not isinstance(author, dict) or not author.get("login"):
+                    continue
+                post_url = f"{self.website_url.rstrip('/')}/{discussion.get('title', '').strip('/')}"
+                comment_info = Comment(
+                    post_url=post_url,
+                    discussion_url=comment.get("discussionUrl") or discussion.get("url", ""),
+                    author=author["login"],
+                    comment_url=comment.get("url", "")
+                )
+                all_comments.append(comment_info)
+                if author["login"] not in seen_authors:
+                    seen_authors.add(author["login"])
+                    authors.append(author["login"])
         
-        for discussion in data['data']['repository']['discussions']['nodes']:
-            if discussion['comments']['totalCount'] > 0:
-                for comment in discussion['comments']['nodes']:
-                    comment_info = Comment(
-                        post_url=f"{self.website_url}{discussion['title']}",
-                        discussion_url=discussion['url'],
-                        author=comment['author']['login'],
-                        comment_url=comment['url']
-                    )
-                    all_comments.append(comment_info)
-                    authors.add(comment['author']['login'])
-        
-        return all_comments, list(authors)
+        return all_comments, authors
 
     def fetch_author_info(self, authors: List[str]) -> Dict[str, AuthorInfo]:
+        if not authors:
+            return {}
         user_query = self._generate_user_query(authors)
-        author_data = self.api.post_query(user_query)['data']
-        return {
-            author['login']: AuthorInfo(name=author['name'], url=author['url'])
-            for author in author_data.values()
-        }
+        author_data = self.api.post_query(user_query).get("data") or {}
+        result = {}
+        for author in author_data.values():
+            if not isinstance(author, dict) or not author.get("login"):
+                continue
+            result[author["login"]] = AuthorInfo(
+                name=author.get("name"),
+                url=author.get("url") or f"https://github.com/{author['login']}"
+            )
+        return result
 
     @staticmethod
     def generate_html_content(comments: List[Comment], url_titles: List[Tuple[str, str]], author_info: Dict[str, AuthorInfo]) -> str:
@@ -106,15 +150,22 @@ class GitHubCommentsExtractor:
     <div class="comments-title">آخرین دیدگاه‌ها</div>
     """
         for comment, (url, title) in zip(comments, url_titles):
-            author_info_item = author_info[comment.author]
+            author_info_item = author_info.get(
+                comment.author,
+                AuthorInfo(name=comment.author, url=f"https://github.com/{comment.author}")
+            )
             name = author_info_item.name or comment.author
             post_title = title.split('|')[0]
+            name = html.escape(str(name))
+            post_title = html.escape(str(post_title))
+            author_url = html.escape(author_info_item.url, quote=True)
+            post_url = html.escape(comment.post_url, quote=True)
             
             html_content += f"""
     <div class="comment-item">
-    <a href="{author_info_item.url}">{name}</a>
+    <a href="{author_url}">{name}</a>
      در 
-    <a href="{comment.post_url}">{post_title}</a>
+    <a href="{post_url}">{post_title}</a>
     </div>"""
         
         html_content += "</div>"
@@ -136,7 +187,10 @@ class GitHubCommentsExtractor:
     @staticmethod
     def print_results(comments: List[Comment], url_titles: List[Tuple[str, str]], author_info: Dict[str, AuthorInfo]) -> None:
         for comment, (url, title) in zip(comments, url_titles):
-            author_info_item = author_info[comment.author]
+            author_info_item = author_info.get(
+                comment.author,
+                AuthorInfo(name=comment.author, url=f"https://github.com/{comment.author}")
+            )
             name = author_info_item.name or comment.author
             post_title = title.split('|')[0]
             
@@ -157,3 +211,4 @@ if __name__ == "__main__":
         extractor.run()
     except (ConfigurationError, APIError) as e:
         print(f"Error: {str(e)}")
+        sys.exit(1)

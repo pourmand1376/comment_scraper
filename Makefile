@@ -7,10 +7,6 @@ run: ## run python file
 		set -a; \
 		. ./.env; \
 		set +a; \
-		echo "Contents of .env file:"; \
-		cat .env; \
-		echo "Environment variables after loading .env:"; \
-		env | grep -E "TOKEN|PYTHON_"; \
 		python main.py "$$TOKEN"; \
 	else \
 		echo "No .env file found. Proceeding without it."; \
