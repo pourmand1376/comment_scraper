@@ -5,9 +5,10 @@ import concurrent.futures
 def get_title(url):
     try:
         response = requests.get(url, timeout=5)
+        response.raise_for_status()
         soup = BeautifulSoup(response.text, 'html.parser')
-        title = soup.title.string if soup.title else "No title found"
-        return url, title.strip()
+        title = soup.title.get_text(" ", strip=True) if soup.title else "No title found"
+        return url, title.strip() or "No title found"
     except Exception as e:
         return url, f"Error: {str(e)}"
 
